@@ -207,6 +207,7 @@ int main() {
       auto start = std::chrono::system_clock::now();
 
       p->kill(SIGKILL);
+      p->wait();
       p = nullptr;
 
       auto end = std::chrono::system_clock::now();
@@ -579,6 +580,70 @@ int main() {
 
     dispatcher->terminate();
     dispatcher = nullptr;
+  };
+
+  "output remains available after the child ignores SIGHUP"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto ready = pqrs::make_thread_wait();
+    auto exited = pqrs::make_thread_wait();
+    std::string output;
+    int exit_status = 0;
+
+    pqrs::process::process p(dispatcher,
+                             {"/bin/sh", "-c", "trap '' HUP; echo ready; /bin/sleep 1.2; echo after"});
+    auto connection = p.connect({
+        .stdout_received = [&](const auto& buffer) {
+          output.append(buffer->begin(), buffer->end());
+          if (output == "ready\n") {
+            ready->notify();
+          }
+        },
+        .exited = [&](int status) {
+          exit_status = status;
+          exited->notify();
+        },
+    });
+    p.run();
+    expect(ready->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    p.kill(SIGHUP);
+    expect(exited->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    p.wait();
+
+    expect(output == "ready\nafter\n");
+    expect(WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 0);
+  };
+
+  "one child cannot keep another child's output pipes open"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto exited = pqrs::make_thread_wait();
+    std::string output;
+
+    pqrs::process::process first(dispatcher, {"/bin/echo", "first"});
+    auto connection = first.connect({
+        .stdout_received = [&](const auto& buffer) {
+          output.append(buffer->begin(), buffer->end());
+        },
+        .exited = [exited](int) {
+          exited->notify();
+        },
+    });
+
+    pqrs::process::process unrelated(dispatcher, {"/bin/sleep", "30"});
+    unrelated.run();
+    expect(unrelated.get_pid().has_value()) << fatal;
+
+    first.run();
+    const auto completed = exited->wait_notice_for(std::chrono::seconds(2));
+    const auto unrelated_still_running = unrelated.get_pid().has_value();
+    unrelated.kill(SIGKILL);
+    unrelated.wait();
+    first.wait();
+
+    expect(completed) << fatal;
+    expect(unrelated_still_running);
+    expect(output == "first\n");
   };
 
   "process and execute handle an unavailable child status"_test = [] {

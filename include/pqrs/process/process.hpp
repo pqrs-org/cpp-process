@@ -127,17 +127,16 @@ private:
       return;
     }
 
-    killed_ = false;
-
     //
-    // Run failed immediately if no argv is specified.
+    // Run fails when no argv is specified or an output pipe is unavailable.
     //
     // Note:
     // `argv_` is assembled by `make_argv`, which always appends a trailing `nullptr`,
     // so its size is `1` when the original argv is empty.
     //
 
-    if (argv_.size() <= 1 || !argv_[0]) {
+    if (argv_.size() <= 1 || !argv_[0] ||
+        !stdout_pipe_->get_read_end() || !stderr_pipe_->get_read_end()) {
       enqueue_to_dispatcher([this] {
         notify<&handlers::run_failed>();
       });
@@ -151,12 +150,17 @@ private:
     std::lock_guard<std::mutex> lock(thread_mutex_);
 
     pid_t pid;
-    if (posix_spawn(&pid,
-                    argv_[0],
-                    file_actions_->get_actions(),
-                    nullptr,
-                    &(argv_[0]),
-                    environ) != 0) {
+    int spawn_error;
+    {
+      std::lock_guard spawn_lock(pipe::spawn_mutex_);
+      spawn_error = posix_spawn(&pid,
+                                argv_[0],
+                                file_actions_->get_actions(),
+                                nullptr,
+                                &(argv_[0]),
+                                environ);
+    }
+    if (spawn_error != 0) {
       enqueue_to_dispatcher([this] {
         notify<&handlers::run_failed>();
       });
@@ -207,7 +211,7 @@ private:
               break;
             } else if (poll_result == 0) {
               // timeout
-              if (killed_) {
+              if (stop_polling_on_timeout_) {
                 break;
               }
               continue;
@@ -294,11 +298,10 @@ private:
 
 public:
   void kill(int signal) {
-    killed_ = true;
-
     std::lock_guard<std::mutex> lock(pid_mutex_);
-    if (pid_) {
-      ::kill(*pid_, signal);
+    if (pid_ && ::kill(*pid_, signal) == 0 && signal == SIGKILL) {
+      // Descendants can hold the pipes open after the child is killed.
+      stop_polling_on_timeout_ = true;
     }
   }
 
@@ -378,6 +381,7 @@ private:
   }
 
   void cleanup_process_resources() {
+    stop_polling_on_timeout_ = true;
     kill(SIGKILL);
     wait();
 
@@ -454,7 +458,7 @@ private:
   std::thread thread_;
   std::mutex thread_mutex_;
 
-  std::atomic<bool> killed_{false};
+  std::atomic<bool> stop_polling_on_timeout_{false};
   std::atomic<bool> run_started_{false};
 };
 } // namespace pqrs::process
