@@ -16,8 +16,8 @@ public:
                  argv) {
     // `process_.wait()` joins the polling thread, but the signal handlers are
     // invoked on the dispatcher thread. Use `wait` to ensure that the enqueued
-    // `stdout_received`, `stderr_received`, `run_failed`, and `exited` handlers
-    // have been called before capturing the results.
+    // output handlers and the terminal notification have been called before
+    // capturing the results.
     const auto wait = pqrs::make_thread_wait();
 
     std::stringstream stdout;
@@ -39,6 +39,9 @@ public:
         },
         .exited = [this, wait](auto&& status) {
           exit_code_ = WIFEXITED(status) ? std::optional<int>(WEXITSTATUS(status)) : std::nullopt;
+          wait->notify();
+        },
+        .wait_failed = [wait](const auto&) {
           wait->notify();
         },
     });

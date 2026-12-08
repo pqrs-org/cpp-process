@@ -1,11 +1,26 @@
 #include <atomic>
 #include <boost/ut.hpp>
+#include <cerrno>
 #include <chrono>
 #include <csignal>
 #include <pqrs/process.hpp>
 #include <pqrs/string.hpp>
 #include <pthread.h>
+#include <stdexcept>
+#include <system_error>
 #include <thread>
+#include <type_traits>
+
+namespace pqrs::process {
+struct process_test_access final {
+  static void fail_polling_thread_start(process& p, std::optional<pid_t>& spawned_pid) {
+    p.run_impl([&](auto&&) -> std::thread {
+      spawned_pid = p.get_pid();
+      throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    });
+  }
+};
+} // namespace pqrs::process
 
 namespace {
 
@@ -40,6 +55,25 @@ public:
 private:
   struct sigaction old_action_{};
   sigset_t old_mask_{};
+};
+
+class scoped_sigchld_ignore final {
+public:
+  scoped_sigchld_ignore() {
+    struct sigaction action{};
+    action.sa_handler = SIG_IGN;
+    sigemptyset(&action.sa_mask);
+    if (sigaction(SIGCHLD, &action, &old_action_) != 0) {
+      throw std::system_error(errno, std::generic_category(), "sigaction");
+    }
+  }
+
+  ~scoped_sigchld_ignore() {
+    sigaction(SIGCHLD, &old_action_, nullptr);
+  }
+
+private:
+  struct sigaction old_action_{};
 };
 
 template <typename F>
@@ -233,7 +267,7 @@ int main() {
       expect(run_failed_count == 1_i);
     }
 
-    // Multiple wait calls are allowed.
+    // Every concurrent wait call waits for the child to be reaped.
 
     {
       pqrs::process::process p(dispatcher,
@@ -244,15 +278,19 @@ int main() {
                                });
       p.run();
 
-      std::thread t1([&p] {
+      std::atomic<bool> returned_early{false};
+      auto wait_for_exit = [&] {
         p.wait();
-      });
-      std::thread t2([&p] {
-        p.wait();
-      });
+        if (p.get_pid()) {
+          returned_early = true;
+        }
+      };
+      std::thread t1(wait_for_exit);
+      std::thread t2(wait_for_exit);
 
       t1.join();
       t2.join();
+      expect(!returned_early.load());
     }
 
     // Destructor fallback after dispatcher is already terminated.
@@ -541,6 +579,139 @@ int main() {
 
     dispatcher->terminate();
     dispatcher = nullptr;
+  };
+
+  "process and execute handle an unavailable child status"_test = [] {
+    scoped_sigchld_ignore ignore_sigchld;
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto done = pqrs::make_thread_wait();
+    std::error_code wait_error;
+    bool exited = false;
+
+    pqrs::process::process p(dispatcher, {"/usr/bin/true"});
+    auto connection = p.connect({
+        .exited = [&](int) {
+          exited = true;
+          done->notify();
+        },
+        .wait_failed = [&](const auto& error) {
+          wait_error = error;
+          done->notify();
+        },
+    });
+    p.run();
+    p.wait();
+
+    expect(done->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    expect(!exited);
+    expect(wait_error == std::errc::no_child_process);
+    expect(!p.get_pid());
+
+    pqrs::process::execute result({"/bin/echo", "hello"});
+    expect(result.get_stdout() == "hello\n");
+    expect(!result.get_exit_code());
+  };
+
+  "kill can stop a child after its output pipes close"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto ready = pqrs::make_thread_wait();
+    auto done = pqrs::make_thread_wait();
+    int exit_status = 0;
+
+    pqrs::process::process p(dispatcher,
+                             {"/bin/sh", "-c", "exec 2>&-; echo ready; exec 1>&-; exec /bin/sleep 5"});
+    auto connection = p.connect({
+        .stdout_received = [ready](const auto&) {
+          ready->notify();
+        },
+        .exited = [&](int status) {
+          exit_status = status;
+          done->notify();
+        },
+    });
+    p.run();
+    expect(ready->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    p.kill(SIGTERM);
+    p.wait();
+    expect(done->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    expect(WIFSIGNALED(exit_status) && WTERMSIG(exit_status) == SIGTERM);
+    expect(!p.get_pid());
+  };
+
+  "polling thread startup failure reaps the child before returning"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    pqrs::process::process p(dispatcher, {"/bin/sleep", "30"});
+    std::optional<pid_t> spawned_pid;
+
+    expect(throws<std::system_error>([&] {
+      pqrs::process::process_test_access::fail_polling_thread_start(p, spawned_pid);
+    }));
+    expect(spawned_pid.has_value()) << fatal;
+    expect(!p.get_pid());
+
+    int status;
+    const auto result = waitpid(*spawned_pid, &status, WNOHANG);
+    const auto error = errno;
+    expect(result == -1);
+    expect(error == ECHILD);
+  };
+
+  "process notifications continue after subscriber exceptions"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto exited = pqrs::make_thread_wait();
+    auto run_failed = pqrs::make_thread_wait();
+    std::string stdout;
+    std::string stderr;
+    int exit_status = 0;
+
+    pqrs::process::process p(dispatcher, {"/bin/sh", "-c", "echo hello; echo error >&2; exit 7"});
+    auto throwing = p.connect({
+        .stdout_received = [](const auto&) {
+          throw std::runtime_error("stdout observer failed");
+        },
+        .stderr_received = [](const auto&) {
+          throw 1;
+        },
+        .run_failed = [] {
+          throw std::runtime_error("run_failed observer failed");
+        },
+        .exited = [](int) {
+          throw std::runtime_error("exited observer failed");
+        },
+    });
+    auto observer = p.connect({
+        .stdout_received = [&](const auto& buffer) {
+          static_assert(std::is_same_v<std::remove_cvref_t<decltype(buffer)>,
+                                       std::shared_ptr<const std::vector<uint8_t>>>);
+          stdout.append(buffer->begin(), buffer->end());
+        },
+        .stderr_received = [&](const auto& buffer) {
+          static_assert(std::is_same_v<std::remove_cvref_t<decltype(buffer)>,
+                                       std::shared_ptr<const std::vector<uint8_t>>>);
+          stderr.append(buffer->begin(), buffer->end());
+        },
+        .run_failed = [run_failed] {
+          run_failed->notify();
+        },
+        .exited = [&](int status) {
+          exit_status = status;
+          exited->notify();
+        },
+    });
+
+    p.run();
+    p.wait();
+    expect(exited->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    expect(stdout == "hello\n");
+    expect(stderr == "error\n");
+    expect(WIFEXITED(exit_status) && WEXITSTATUS(exit_status) == 7);
+
+    p.run();
+    expect(run_failed->wait_notice_for(std::chrono::seconds(5)));
   };
 
   "an exit handler can destroy its process"_test = [] {

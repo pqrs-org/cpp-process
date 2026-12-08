@@ -56,6 +56,9 @@ int main() {
         .exited = [](auto&& status) {
           std::cout << "exited: " << status << std::endl;
         },
+        .wait_failed = [](const auto& error) {
+          std::cerr << "wait_failed: " << error.message() << std::endl;
+        },
     });
     p.run();
     p.wait();
