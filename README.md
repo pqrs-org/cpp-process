@@ -10,6 +10,7 @@ A utility of process handling.
 cpp-process depends the following classes.
 
 - [pqrs::dispatcher](https://github.com/pqrs-org/cpp-dispatcher)
+- [pqrs::gsl](https://github.com/pqrs-org/cpp-gsl)
 - [pqrs::signal_slot](https://github.com/pqrs-org/cpp-signal_slot)
 
 ## Install
