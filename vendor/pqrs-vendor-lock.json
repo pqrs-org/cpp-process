@@ -1,6 +1,6 @@
 [
-  "nod",
   "pqrs_dispatcher",
+  "pqrs_signal_slot",
   "pqrs_string",
   "ut"
 ]

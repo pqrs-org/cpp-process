@@ -72,6 +72,7 @@ int main() {
       const auto wait = pqrs::make_thread_wait();
       std::string stdout;
       std::string stderr;
+      int removed_callbacks = 0;
       bool stdout_called_on_dispatcher_thread = false;
       bool stderr_called_on_dispatcher_thread = false;
       bool exited_called_on_dispatcher_thread = false;
@@ -81,21 +82,35 @@ int main() {
                                    "-c",
                                    "echo hello; echo error >&2",
                                });
-      p.stdout_received.connect([&p, &stdout, &stdout_called_on_dispatcher_thread](auto&& buffer) {
-        stdout_called_on_dispatcher_thread = p.dispatcher_thread();
-        for (const auto& c : *buffer) {
-          stdout += c;
-        }
+      expect(!p.connect({}).connected());
+      auto removed_connection = p.connect({
+          .stdout_received = [&](const auto&) {
+            ++removed_callbacks;
+          },
+          .exited = [&](int) {
+            ++removed_callbacks;
+          },
       });
-      p.stderr_received.connect([&p, &stderr, &stderr_called_on_dispatcher_thread](auto&& buffer) {
-        stderr_called_on_dispatcher_thread = p.dispatcher_thread();
-        for (const auto& c : *buffer) {
-          stderr += c;
-        }
-      });
-      p.exited.connect([&p, &exited_called_on_dispatcher_thread, wait](auto&&) {
-        exited_called_on_dispatcher_thread = p.dispatcher_thread();
-        wait->notify();
+      expect(removed_connection.connected());
+      removed_connection.reset();
+
+      auto connection = p.connect({
+          .stdout_received = [&p, &stdout, &stdout_called_on_dispatcher_thread](auto&& buffer) {
+            stdout_called_on_dispatcher_thread = p.dispatcher_thread();
+            for (const auto& c : *buffer) {
+              stdout += c;
+            }
+          },
+          .stderr_received = [&p, &stderr, &stderr_called_on_dispatcher_thread](auto&& buffer) {
+            stderr_called_on_dispatcher_thread = p.dispatcher_thread();
+            for (const auto& c : *buffer) {
+              stderr += c;
+            }
+          },
+          .exited = [&p, &exited_called_on_dispatcher_thread, wait](auto&&) {
+            exited_called_on_dispatcher_thread = p.dispatcher_thread();
+            wait->notify();
+          },
       });
       p.run();
       std::cout << "pid: " << *(p.get_pid()) << std::endl;
@@ -108,6 +123,7 @@ int main() {
       expect(stdout_called_on_dispatcher_thread);
       expect(stderr_called_on_dispatcher_thread);
       expect(exited_called_on_dispatcher_thread);
+      expect(removed_callbacks == 0);
     }
 
     {
@@ -134,18 +150,20 @@ int main() {
                                                             "-c",
                                                             "echo hello; sleep 30; echo world",
                                                         });
-      p->stdout_received.connect([&stdout, hello_wait](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stdout += c;
-        }
-        if (stdout == "hello\n") {
-          hello_wait->notify();
-        }
-      });
-      p->stderr_received.connect([&stderr](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stderr += c;
-        }
+      auto connection = p->connect({
+          .stdout_received = [&stdout, hello_wait](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stdout += c;
+            }
+            if (stdout == "hello\n") {
+              hello_wait->notify();
+            }
+          },
+          .stderr_received = [&stderr](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stderr += c;
+            }
+          },
       });
       p->run();
       std::cout << "pid: " << *(p->get_pid()) << std::endl;
@@ -200,9 +218,11 @@ int main() {
                                    "/bin/echo",
                                    "hello",
                                });
-      p.run_failed.connect([&run_failed_count, wait] {
-        ++run_failed_count;
-        wait->notify();
+      auto connection = p.connect({
+          .run_failed = [&run_failed_count, wait] {
+            ++run_failed_count;
+            wait->notify();
+          },
       });
       p.run();
       p.wait();
@@ -278,13 +298,15 @@ int main() {
                                    "-c",
                                    "sleep 0.2; kill -USR1 $PPID; sleep 0.2; echo poll-eintr",
                                });
-      p.stdout_received.connect([&stdout](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stdout += c;
-        }
-      });
-      p.exited.connect([&exited](auto&&) {
-        exited = true;
+      auto connection = p.connect({
+          .stdout_received = [&stdout](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stdout += c;
+            }
+          },
+          .exited = [&exited](auto&&) {
+            exited = true;
+          },
       });
       p.run();
       set_sigusr1_blocked(true);
@@ -316,8 +338,10 @@ int main() {
                                    "-c",
                                    "exec 1>&-; exec 2>&-; sleep 0.2; kill -USR1 $PPID; sleep 0.2; exit 7",
                                });
-      p.exited.connect([&exit_code](auto&& status) {
-        exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+      auto connection = p.connect({
+          .exited = [&exit_code](auto&& status) {
+            exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : -2;
+          },
       });
       p.run();
       set_sigusr1_blocked(true);
@@ -342,24 +366,26 @@ int main() {
                                  std::vector<std::string>{
                                      "./build/hello",
                                  });
-        p.stdout_received.connect([&stdout, hello_wait](auto&& buffer) {
-          for (const auto& c : *buffer) {
-            stdout += c;
-          }
-          if (stdout == "hello\n") {
-            hello_wait->notify();
-          }
-        });
-        p.stderr_received.connect([&stderr](auto&& buffer) {
-          for (const auto& c : *buffer) {
-            stderr += c;
-          }
-        });
-        p.run_failed.connect([] {
-          std::cout << "run_failed" << std::endl;
-        });
-        p.exited.connect([](auto&& status) {
-          std::cout << "exited: " << status << std::endl;
+        auto connection = p.connect({
+            .stdout_received = [&stdout, hello_wait](auto&& buffer) {
+              for (const auto& c : *buffer) {
+                stdout += c;
+              }
+              if (stdout == "hello\n") {
+                hello_wait->notify();
+              }
+            },
+            .stderr_received = [&stderr](auto&& buffer) {
+              for (const auto& c : *buffer) {
+                stderr += c;
+              }
+            },
+            .run_failed = [] {
+              std::cout << "run_failed" << std::endl;
+            },
+            .exited = [](auto&& status) {
+              std::cout << "exited: " << status << std::endl;
+            },
         });
         p.run();
 
@@ -384,18 +410,20 @@ int main() {
                                    "/bin/sh",
                                    "-c",
                                    "/not_found.sh"});
-      p.stdout_received.connect([&stdout](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stdout += c;
-        }
-      });
-      p.stderr_received.connect([&stderr](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stderr += c;
-        }
-      });
-      p.exited.connect([wait](auto&&) {
-        wait->notify();
+      auto connection = p.connect({
+          .stdout_received = [&stdout](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stdout += c;
+            }
+          },
+          .stderr_received = [&stderr](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stderr += c;
+            }
+          },
+          .exited = [wait](auto&&) {
+            wait->notify();
+          },
       });
       p.run();
       std::cout << "pid: " << *(p.get_pid()) << std::endl;
@@ -418,18 +446,20 @@ int main() {
                                    "/bin/sh",
                                    "-c",
                                    "echo hello; exec 1>&-; sleep 1; echo world >&2"});
-      p.stdout_received.connect([&stdout](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stdout += c;
-        }
-      });
-      p.stderr_received.connect([&stderr](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stderr += c;
-        }
-      });
-      p.exited.connect([wait](auto&&) {
-        wait->notify();
+      auto connection = p.connect({
+          .stdout_received = [&stdout](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stdout += c;
+            }
+          },
+          .stderr_received = [&stderr](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stderr += c;
+            }
+          },
+          .exited = [wait](auto&&) {
+            wait->notify();
+          },
       });
       p.run();
       std::cout << "pid: " << *(p.get_pid()) << std::endl;
@@ -450,13 +480,15 @@ int main() {
       bool run_failed_called_on_dispatcher_thread = false;
 
       pqrs::process::process p(dispatcher, std::vector<std::string>{});
-      p.run_failed.connect([&p, &run_failed, &run_failed_called_on_dispatcher_thread, wait] {
-        run_failed = true;
-        run_failed_called_on_dispatcher_thread = p.dispatcher_thread();
-        wait->notify();
-      });
-      p.exited.connect([&exited](auto&&) {
-        exited = true;
+      auto connection = p.connect({
+          .run_failed = [&p, &run_failed, &run_failed_called_on_dispatcher_thread, wait] {
+            run_failed = true;
+            run_failed_called_on_dispatcher_thread = p.dispatcher_thread();
+            wait->notify();
+          },
+          .exited = [&exited](auto&&) {
+            exited = true;
+          },
       });
       p.run();
 
@@ -479,18 +511,20 @@ int main() {
                                    "/bin/sh",
                                    "-c",
                                    "echo $HOME"});
-      p.stdout_received.connect([&stdout](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stdout += c;
-        }
-      });
-      p.stderr_received.connect([&stderr](auto&& buffer) {
-        for (const auto& c : *buffer) {
-          stderr += c;
-        }
-      });
-      p.exited.connect([wait](auto&&) {
-        wait->notify();
+      auto connection = p.connect({
+          .stdout_received = [&stdout](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stdout += c;
+            }
+          },
+          .stderr_received = [&stderr](auto&& buffer) {
+            for (const auto& c : *buffer) {
+              stderr += c;
+            }
+          },
+          .exited = [wait](auto&&) {
+            wait->notify();
+          },
       });
       p.run();
       std::cout << "pid: " << *(p.get_pid()) << std::endl;
@@ -507,6 +541,30 @@ int main() {
 
     dispatcher->terminate();
     dispatcher = nullptr;
+  };
+
+  "an exit handler can destroy its process"_test = [] {
+    auto time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
+    auto dispatcher = std::make_shared<pqrs::dispatcher::dispatcher>(time_source);
+    auto p = std::make_unique<pqrs::process::process>(dispatcher, std::vector<std::string>{"/usr/bin/true"});
+    auto submitted = pqrs::make_thread_wait();
+    auto exited = pqrs::make_thread_wait();
+
+    auto connection = p->connect({
+        .exited = [&p, submitted, exited](int) {
+          submitted->wait_notice();
+          p.reset();
+          exited->notify();
+        },
+    });
+
+    p->run();
+    submitted->notify();
+    expect(exited->wait_notice_for(std::chrono::seconds(5))) << fatal;
+    expect(p == nullptr);
+
+    connection.reset();
+    expect(!connection.connected());
   };
 
   "execute"_test = [] {

@@ -10,15 +10,19 @@
 #include <atomic>
 #include <cerrno>
 #include <csignal>
-#include <nod/nod.hpp>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <poll.h>
 #include <pqrs/dispatcher.hpp>
+#include <pqrs/gsl.hpp>
+#include <pqrs/signal_slot.hpp>
 #include <spawn.h>
 #include <string>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 #ifdef __APPLE__
@@ -26,19 +30,33 @@ extern char** environ;
 #endif
 
 namespace pqrs::process {
-// Capture the data using a signal for commands like top -l that produce output at regular intervals.
+// Capture output from commands such as top -l as it arrives.
 class process final : public dispatcher::extra::dispatcher_client {
 private:
+  using output_buffer = std::shared_ptr<std::vector<uint8_t>>;
+
   // Keep the guard first so member initialization failures also detach.
   pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard dispatcher_client_constructor_exception_guard_{*this};
 
 public:
-  // Signals (invoked from the dispatcher thread)
+  struct handlers final {
+    std::function<void(output_buffer)> stdout_received{};
+    std::function<void(output_buffer)> stderr_received{};
+    std::function<void()> run_failed{};
+    std::function<void(int)> exited{};
+  };
 
-  nod::signal<void(std::shared_ptr<std::vector<uint8_t>>)> stdout_received;
-  nod::signal<void(std::shared_ptr<std::vector<uint8_t>>)> stderr_received;
-  nod::signal<void()> run_failed;
-  nod::signal<void(int)> exited;
+  // Handlers run on the dispatcher. The connection owns all supplied handlers.
+  // Omitted handlers are skipped. Reset or destroy the connection outside its callbacks.
+  [[nodiscard]] signal_slot::scoped_connection connect(const handlers& callbacks) {
+    // Copying a callable can destroy this process.
+    auto weak = pqrs::make_weak(notifications_);
+    return subscribe(weak, handlers(callbacks));
+  }
+
+  [[nodiscard]] signal_slot::scoped_connection connect(handlers&& callbacks) {
+    return subscribe(pqrs::make_weak(notifications_), std::move(callbacks));
+  }
 
   // Methods
 
@@ -86,7 +104,7 @@ public:
     // in the constructor and consumed by the first run, so subsequent runs fail.
     if (run_started_.exchange(true)) {
       enqueue_to_dispatcher([this] {
-        run_failed();
+        notify<&handlers::run_failed>();
       });
       return;
     }
@@ -103,7 +121,7 @@ public:
 
     if (argv_.size() <= 1 || !argv_[0]) {
       enqueue_to_dispatcher([this] {
-        run_failed();
+        notify<&handlers::run_failed>();
       });
       return;
     }
@@ -120,7 +138,7 @@ public:
                     &(argv_[0]),
                     environ) != 0) {
       enqueue_to_dispatcher([this] {
-        run_failed();
+        notify<&handlers::run_failed>();
       });
       return;
     }
@@ -218,11 +236,11 @@ public:
 
               if (stdout_fd && poll_file_descriptor.fd == *stdout_fd) {
                 enqueue_to_dispatcher([this, b] {
-                  stdout_received(b);
+                  notify<&handlers::stdout_received>(b);
                 });
               } else if (stderr_fd && poll_file_descriptor.fd == *stderr_fd) {
                 enqueue_to_dispatcher([this, b] {
-                  stderr_received(b);
+                  notify<&handlers::stderr_received>(b);
                 });
               }
 
@@ -249,7 +267,7 @@ public:
             set_pid(std::nullopt);
 
             enqueue_to_dispatcher([this, stat] {
-              exited(stat);
+              notify<&handlers::exited>(stat);
             });
           }
         }
@@ -280,6 +298,35 @@ public:
   }
 
 private:
+  using notification = std::function<void(const handlers&)>;
+  using notification_signal = signal_slot::signal<void(const notification&)>;
+
+  static signal_slot::scoped_connection subscribe(const std::weak_ptr<notification_signal>& weak,
+                                                  handlers&& callbacks) {
+    if (!callbacks.stdout_received && !callbacks.stderr_received &&
+        !callbacks.run_failed && !callbacks.exited) {
+      return {};
+    }
+
+    auto stored = std::make_shared<handlers>(std::move(callbacks));
+    if (auto notifications = weak.lock()) {
+      return notifications->connect([stored = std::move(stored)](const notification& deliver) {
+        deliver(*stored);
+      });
+    }
+
+    return {};
+  }
+
+  template <auto Member, typename... Args>
+  void notify(const Args&... args) {
+    (*notifications_)([&](const handlers& callbacks) {
+      if (const auto& callback = callbacks.*Member) {
+        callback(args...);
+      }
+    });
+  }
+
   void cleanup_process_resources() {
     kill(SIGKILL);
     wait();
@@ -339,6 +386,8 @@ private:
 
     return actions;
   }
+
+  const pqrs::not_null_shared_ptr_t<notification_signal> notifications_ = std::make_shared<notification_signal>();
 
   std::vector<std::vector<char>> argv_buffer_;
 

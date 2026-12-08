@@ -35,25 +35,27 @@ int main() {
                                  "-n",
                                  "3",
                              });
-    p.stdout_received.connect([](auto&& buffer) {
-      std::cout << "stdout: ";
-      for (const auto& c : *buffer) {
-        std::cout << c;
-      }
-      std::cout << std::endl;
-    });
-    p.stderr_received.connect([](auto&& buffer) {
-      std::cout << "stderr: ";
-      for (const auto& c : *buffer) {
-        std::cout << c;
-      }
-      std::cout << std::endl;
-    });
-    p.run_failed.connect([] {
-      std::cout << "run_failed" << std::endl;
-    });
-    p.exited.connect([](auto&& status) {
-      std::cout << "exited: " << status << std::endl;
+    auto connection = p.connect({
+        .stdout_received = [](auto&& buffer) {
+          std::cout << "stdout: ";
+          for (const auto& c : *buffer) {
+            std::cout << c;
+          }
+          std::cout << std::endl;
+        },
+        .stderr_received = [](auto&& buffer) {
+          std::cout << "stderr: ";
+          for (const auto& c : *buffer) {
+            std::cout << c;
+          }
+          std::cout << std::endl;
+        },
+        .run_failed = [] {
+          std::cout << "run_failed" << std::endl;
+        },
+        .exited = [](auto&& status) {
+          std::cout << "exited: " << status << std::endl;
+        },
     });
     p.run();
     p.wait();
