@@ -58,8 +58,8 @@
 //   #include <pqrs/dispatcher.hpp>
 //   #include <utility>
 //
-//   class debounced_observer final : public pqrs::dispatcher::extra::dispatcher_client {
-//     pqrs::dispatcher::extra::dispatcher_client_constructor_exception_guard guard_{*this};
+//   class debounced_observer final : public pqrs::dispatcher::dispatcher_client {
+//     pqrs::dispatcher::dispatcher_client_constructor_exception_guard guard_{*this};
 //
 //   public:
 //     debounced_observer(std::weak_ptr<pqrs::dispatcher::dispatcher> dispatcher,

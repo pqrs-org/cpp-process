@@ -2,5 +2,6 @@
   "pqrs_dispatcher",
   "pqrs_signal_slot",
   "pqrs_string",
+  "pqrs_thread_wait",
   "ut"
 ]

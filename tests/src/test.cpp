@@ -1,3 +1,4 @@
+#include <pqrs/thread_wait.hpp>
 #include <atomic>
 #include <boost/ut.hpp>
 #include <cerrno>
@@ -294,7 +295,7 @@ int main() {
       expect(!returned_early.load());
     }
 
-    // Destructor fallback after dispatcher is already terminated.
+    // A running process is cleaned up before its dispatcher terminates.
 
     {
       auto local_time_source = std::make_shared<pqrs::dispatcher::hardware_time_source>();
@@ -308,14 +309,13 @@ int main() {
       p->run();
       expect(static_cast<bool>(p->get_pid()));
 
-      local_dispatcher->terminate();
-
       auto start = std::chrono::system_clock::now();
       p = nullptr;
       auto end = std::chrono::system_clock::now();
       auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
 
       expect(elapsed < 3000);
+      local_dispatcher->terminate();
     }
 
     // EINTR while poll is waiting should not stop reading stdout.
@@ -356,7 +356,7 @@ int main() {
       }));
       expect(stdout == "poll-eintr\n");
 
-      local_dispatcher->terminate();
+      // The process is destroyed before local_dispatcher at scope exit.
     }
 
     // EINTR while waitpid is waiting should not drop the exited signal.
@@ -391,7 +391,7 @@ int main() {
       }));
       expect(exit_code.load() == 7_i);
 
-      local_dispatcher->terminate();
+      // The process is destroyed before local_dispatcher at scope exit.
     }
 
     // SIGHUP will be ignored by program.
