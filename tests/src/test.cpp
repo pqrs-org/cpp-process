@@ -1,4 +1,3 @@
-#include <pqrs/thread_wait.hpp>
 #include <atomic>
 #include <boost/ut.hpp>
 #include <cerrno>
@@ -6,6 +5,7 @@
 #include <csignal>
 #include <pqrs/process.hpp>
 #include <pqrs/string.hpp>
+#include <pqrs/thread_wait.hpp>
 #include <pthread.h>
 #include <stdexcept>
 #include <system_error>
